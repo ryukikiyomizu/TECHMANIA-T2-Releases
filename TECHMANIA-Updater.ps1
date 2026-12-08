@@ -20,13 +20,82 @@ function Write-Step([string]$message) {
     Write-Host "[TECHMANIA Updater] $message"
 }
 
-function Find-Asset($release, [string]$name) {
-    return $release.assets | Where-Object { $_.name -eq $name } | Select-Object -First 1
+function Get-LatestReleaseTag([hashtable]$headers) {
+    $page = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 8 -Headers $headers -Uri "https://github.com/$repository/releases/latest"
+    $uri = if ($page.BaseResponse -is [Net.HttpWebResponse]) {
+        $page.BaseResponse.ResponseUri
+    } else {
+        $page.BaseResponse.RequestMessage.RequestUri
+    }
+    $prefix = "/$repository/releases/tag/"
+    if ($null -eq $uri -or $uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or
+        -not $uri.AbsolutePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'GitHub did not return a cabinet release.'
+    }
+    $tag = [Uri]::UnescapeDataString($uri.AbsolutePath.Substring($prefix.Length))
+    if ($tag -notmatch '^[a-z0-9][a-z0-9._-]{0,127}$') {
+        throw 'GitHub returned an invalid cabinet release tag.'
+    }
+    return $tag
+}
+
+function Test-ReleaseConnectionFailure([Exception]$failure) {
+    for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
+        if ($cause -is [Net.WebException] -and $cause.Status -in @(
+            'NameResolutionFailure', 'ProxyNameResolutionFailure', 'ConnectFailure',
+            'Timeout', 'ConnectionClosed', 'ReceiveFailure', 'SendFailure', 'KeepAliveFailure'
+        )) { return $true }
+    }
+    return $false
+}
+
+function Get-CabinetBuildVersion([string]$tag) {
+    if ($tag -match '^v([0-9]+[.][0-9]+[.][0-9]+)-t2[.]([0-9]{8})[.]([0-9]+)$') {
+        $base = [version] $Matches[1]
+        $build = [version] "$($Matches[2]).$($Matches[3])"
+        return [pscustomobject]@{ Base = $base; Build = $build }
+    }
+    return $null
 }
 
 function Remove-LegacyLauncher {
     if (Test-Path -LiteralPath $legacyStagedLauncherPath -PathType Leaf) {
         Remove-Item -LiteralPath $legacyStagedLauncherPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Assert-GameStopped {
+    $gamePath = Join-Path $gameRoot 'TECHMANIA.exe'
+    $instances = Get-Process -Name 'TECHMANIA' -ErrorAction SilentlyContinue
+    foreach ($game in $instances) {
+        if ($game.HasExited) { continue }
+        $runningPath = $game.Path
+        if ($game.HasExited) { continue }
+        if ([string]::IsNullOrEmpty($runningPath)) {
+            throw "Cannot verify TECHMANIA PID $($game.Id). Close it before installing an update."
+        }
+        if ($runningPath.Equals($gamePath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Close TECHMANIA before installing an update.'
+        }
+    }
+}
+
+function Stop-CabinetPublisher {
+    $publisherPath = Join-Path $gameRoot 'MXGG-CabinetSync.exe'
+    foreach ($publisher in (Get-Process -Name 'MXGG-CabinetSync' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($publisher.HasExited) { continue }
+            $null = $publisher.Handle
+            if (-not [string]::Equals($publisher.Path, $publisherPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $publisher.Kill()
+            if (-not $publisher.WaitForExit(5000)) { throw 'Could not stop cabinet sync for the update.' }
+        }
+        catch {
+            if (-not $publisher.HasExited) { throw }
+        }
+        finally {
+            $publisher.Dispose()
+        }
     }
 }
 
@@ -76,22 +145,17 @@ function Install-StagedLauncher {
     }
 }
 
+$contactingReleaseServer = $false
 try {
-    if (Get-Process -Name 'TECHMANIA' -ErrorAction SilentlyContinue) {
-        throw 'Close TECHMANIA before installing an update.'
-    }
-
+    Assert-GameStopped
     Install-StagedLauncher
     Write-Step 'Checking GitHub Releases...'
     $headers = @{
-        'Accept' = 'application/vnd.github+json'
         'User-Agent' = 'TECHMANIA-T2-Updater'
     }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repository/releases/latest" -Headers $headers
-    $releaseTag = [string]$release.tag_name
-    if ([string]::IsNullOrWhiteSpace($releaseTag)) {
-        throw 'The latest release has no version tag.'
-    }
+    $contactingReleaseServer = $true
+    $releaseTag = Get-LatestReleaseTag $headers
+    $contactingReleaseServer = $false
 
     $installedTag = ''
     if (Test-Path -LiteralPath $installedTagPath) {
@@ -101,12 +165,17 @@ try {
         Write-Step "Already up to date ($releaseTag)."
         exit 0
     }
-
-    $archiveAsset = Find-Asset $release $archiveName
-    $checksumAsset = Find-Asset $release $checksumName
-    if ($null -eq $archiveAsset -or $null -eq $checksumAsset) {
-        throw 'The latest release is missing its update ZIP or checksum.'
+    if (-not $Force) {
+        $installedBuild = Get-CabinetBuildVersion $installedTag
+        $latestBuild = Get-CabinetBuildVersion $releaseTag
+        if ($installedBuild -and $latestBuild -and ($installedBuild.Base -gt $latestBuild.Base -or
+            ($installedBuild.Base -eq $latestBuild.Base -and $installedBuild.Build -gt $latestBuild.Build))) {
+            Write-Step "Installed cabinet build is newer ($installedTag)."
+            exit 0
+        }
     }
+
+    $assetBase = "https://github.com/$repository/releases/download/$releaseTag"
 
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('TECHMANIA-Updater-' + [Guid]::NewGuid().ToString('N'))
     $downloadedArchive = Join-Path $tempRoot $archiveName
@@ -116,8 +185,10 @@ try {
 
     try {
         Write-Step "Downloading $releaseTag..."
-        Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $archiveAsset.browser_download_url -OutFile $downloadedArchive
-        Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $checksumAsset.browser_download_url -OutFile $downloadedChecksum
+        $contactingReleaseServer = $true
+        Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$assetBase/$checksumName" -OutFile $downloadedChecksum -TimeoutSec 8
+        Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$assetBase/$archiveName" -OutFile $downloadedArchive -TimeoutSec 120
+        $contactingReleaseServer = $false
 
         $expectedHash = ((Get-Content -LiteralPath $downloadedChecksum -Raw).Trim() -split '\s+')[0].ToUpperInvariant()
         $actualHash = (Get-FileHash -LiteralPath $downloadedArchive -Algorithm SHA256).Hash.ToUpperInvariant()
@@ -126,11 +197,13 @@ try {
         }
 
         Write-Step 'Extracting verified update...'
-        Expand-Archive -LiteralPath $downloadedArchive -DestinationPath $stagingRoot -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($downloadedArchive, $stagingRoot)
 
         $hasClient = Test-Path -LiteralPath (Join-Path $stagingRoot 'TECHMANIA.exe')
         $hasT2Theme = Test-Path -LiteralPath (Join-Path $stagingRoot 'Themes\Technika 2.tmtheme')
         $launcherUpdatePath = Join-Path $stagingRoot 'MXGG-TECHMANIA-Launcher.update'
+        $publisherUpdatePath = Join-Path $stagingRoot 'MXGG-CabinetSync.exe'
         $hasLauncherUpdate = Test-Path -LiteralPath $launcherUpdatePath -PathType Leaf
         if (-not $hasClient -and -not $hasT2Theme -and -not $hasLauncherUpdate) {
             throw 'Update package contains neither a client, the Technika 2 theme, nor a launcher update.'
@@ -156,13 +229,16 @@ try {
         if (-not $hasClient) {
             $unexpectedFile = Get-ChildItem -LiteralPath $stagingRoot -File -Recurse |
                 Where-Object { $_.Extension -ne '.tmtheme' -and
-                    -not $_.FullName.Equals($launcherUpdatePath, [StringComparison]::OrdinalIgnoreCase) } |
+                    -not $_.FullName.Equals($launcherUpdatePath, [StringComparison]::OrdinalIgnoreCase) -and
+                    -not $_.FullName.Equals($publisherUpdatePath, [StringComparison]::OrdinalIgnoreCase) } |
                 Select-Object -First 1
             if ($null -ne $unexpectedFile) {
                 throw "Selective update contains an unsupported file: $($unexpectedFile.Name)"
             }
         }
 
+        Assert-GameStopped
+        if (Test-Path -LiteralPath $publisherUpdatePath -PathType Leaf) { Stop-CabinetPublisher }
         $backupRoot = Join-Path $tempRoot 'backup'
         $installedFiles = @()
         $backedUpFiles = @()
@@ -258,6 +334,10 @@ try {
     }
 }
 catch {
+    if ($contactingReleaseServer -and (Test-ReleaseConnectionFailure $_.Exception)) {
+        Write-Step 'Could not reach the release channel. The installed build is ready to launch offline.'
+        exit 2
+    }
     Write-Host "[TECHMANIA Updater] ERROR: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }

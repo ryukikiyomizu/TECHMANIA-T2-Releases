@@ -34,7 +34,7 @@ function makeRelease(tempRoot, files) {
   return { archive, checksum };
 }
 
-function runUpdater(gameRoot, release, force = true) {
+function runUpdater(gameRoot, release, force = true, failure = '') {
   const updater = path.join(gameRoot, 'TECHMANIA-Updater.ps1');
   const wrapper = path.join(gameRoot, 'run-test-update.ps1');
   fs.copyFileSync(updaterSource, updater);
@@ -45,18 +45,24 @@ function Get-Process {
     if ($Name -eq 'TECHMANIA') { return $null }
     Microsoft.PowerShell.Management\Get-Process @PSBoundParameters
 }
-function Invoke-RestMethod {
-    return [pscustomobject]@{
-        tag_name = $env:TEST_RELEASE_TAG
-        assets = @(
-            [pscustomobject]@{ name = 'TECHMANIA-Update.zip'; browser_download_url = $env:TEST_RELEASE_ZIP },
-            [pscustomobject]@{ name = 'TECHMANIA-Update.zip.sha256'; browser_download_url = $env:TEST_RELEASE_CHECKSUM }
-        )
-    }
-}
 function Invoke-WebRequest {
-    param([switch]$UseBasicParsing, [hashtable]$Headers, [string]$Uri, [string]$OutFile)
-    Copy-Item -LiteralPath $Uri -Destination $OutFile -Force
+    param([switch]$UseBasicParsing, [hashtable]$Headers, [string]$Uri, [string]$OutFile, [string]$Method, [int]$TimeoutSec)
+    $prefix = 'https://github.com/ryukikiyomizu/TECHMANIA-T2-Releases/releases/'
+    if ($Uri -eq ($prefix + 'latest') -and $Method -eq 'Head') {
+        if ($env:TEST_FAILURE -eq 'dns') { throw [Net.WebException]::new('Offline', [Net.WebExceptionStatus]::NameResolutionFailure) }
+        if ($env:TEST_FAILURE -eq 'http') { throw [Net.WebException]::new('403 Forbidden', [Net.WebExceptionStatus]::ProtocolError) }
+        $release = [uri]($prefix + 'tag/' + $env:TEST_RELEASE_TAG)
+        return [pscustomobject]@{ BaseResponse = @{ RequestMessage = @{ RequestUri = $release } } }
+    }
+    if ($env:TEST_FAILURE -eq 'download') { throw [Net.WebException]::new('Offline', [Net.WebExceptionStatus]::ConnectFailure) }
+    $assets = $prefix + 'download/' + $env:TEST_RELEASE_TAG + '/'
+    if ($Uri -eq ($assets + 'TECHMANIA-Update.zip')) {
+        Copy-Item -LiteralPath $env:TEST_RELEASE_ZIP -Destination $OutFile -Force
+    } elseif ($Uri -eq ($assets + 'TECHMANIA-Update.zip.sha256')) {
+        Copy-Item -LiteralPath $env:TEST_RELEASE_CHECKSUM -Destination $OutFile -Force
+    } else {
+        throw "Unexpected URL $Uri"
+    }
 }
 if ($env:TEST_FORCE -eq '1') {
     & $env:TEST_UPDATER -Force
@@ -70,15 +76,42 @@ exit $LASTEXITCODE
   return spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper], {
     env: {
       ...process.env,
-      TEST_RELEASE_TAG: 'v-test.1',
+      TEST_RELEASE_TAG: release.tag || 'v-test.1',
       TEST_RELEASE_ZIP: release.archive,
       TEST_RELEASE_CHECKSUM: release.checksum,
       TEST_UPDATER: updater,
-      TEST_FORCE: force ? '1' : '0'
+      TEST_FORCE: force ? '1' : '0',
+      TEST_FAILURE: failure
     },
     encoding: 'utf8'
   });
 }
+
+test('distinguishes network failures from HTTP errors before changing the installed build', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mxgg-updater-offline-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  write(tempRoot, '.techmania-release', 'v-test.0');
+  write(tempRoot, 'TECHMANIA.exe', 'installed');
+  for (const phase of ['dns', 'download']) {
+    const result = runUpdater(tempRoot, {}, false, phase);
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.match(result.stdout, /ready to launch offline/);
+  }
+  const forbidden = runUpdater(tempRoot, {}, false, 'http');
+  assert.equal(forbidden.status, 1, forbidden.stdout + forbidden.stderr);
+  assert.match(forbidden.stdout, /403 Forbidden/);
+  assert.equal(fs.readFileSync(path.join(tempRoot, 'TECHMANIA.exe'), 'utf8'), 'installed');
+  assert.equal(fs.readFileSync(path.join(tempRoot, '.techmania-release'), 'utf8'), 'v-test.0');
+});
+
+test('keeps an installed cabinet build newer than the public release', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mxgg-updater-newer-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  write(tempRoot, '.techmania-release', 'v2.4.1-t2.20261208.1');
+  const result = runUpdater(tempRoot, { tag: 'v2.4.1-t2.20261202.2' }, false, 'download');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Installed cabinet build is newer/);
+});
 
 test('installs a theme-only release and records its tag', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mxgg-updater-theme-'));

@@ -1,13 +1,16 @@
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
+const { setTimeout: delay } = require('node:timers/promises');
+const { powerShell, stopRunningGame } = require('./game-process.cjs');
 const { classifyUpdaterLine } = require('./update-state.cjs');
 
 const APP_ID = 'gg.mxgg.techmania.launcher';
 let mainWindow;
-let updateRunning = false;
+let operationInProgress = false;
 
 function executablePath() {
   return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
@@ -41,7 +44,7 @@ function writeLog(message) {
 }
 
 function sendState(state) {
-  if (!mainWindow?.isDestroyed()) mainWindow.webContents.send('launcher:state', state);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('launcher:state', state);
 }
 
 function installedVersion() {
@@ -52,30 +55,36 @@ function installedVersion() {
   }
 }
 
-function launchGame() {
-  const target = paths();
+async function closeRunningGame(target) {
+  try {
+    const { stdout } = await stopRunningGame(target.game);
+    if (stdout.trim()) writeLog(stdout.trim());
+  } catch (error) {
+    writeLog(`Could not clear running TECHMANIA: ${error.message}`);
+    throw new Error('Could not close the previous TECHMANIA instance. Close it and try again.');
+  }
+}
+
+async function launchGame(target, offline) {
   if (!fs.existsSync(target.game)) {
-    sendState({ stage: 'error', message: 'TECHMANIA.exe is missing. Put the launcher beside the game executable.' });
-    return false;
+    throw new Error('TECHMANIA.exe is missing. Put the launcher beside the game executable.');
   }
 
+  sendState({ stage: 'launching', progress: 100, message: offline ? 'Starting TECHMANIA offline…' : 'Starting TECHMANIA…' });
+  await delay(600);
+  if (mainWindow.isDestroyed()) return app.quit();
+  await closeRunningGame(target);
+  if (mainWindow.isDestroyed()) return app.quit();
   writeLog('Launching TECHMANIA.exe');
   try {
     const child = spawn(target.game, [], { cwd: target.root, detached: true, stdio: 'ignore' });
-    child.once('spawn', () => {
-      child.unref();
-      setTimeout(() => app.quit(), 300);
-    });
-    child.once('error', (error) => {
-      writeLog(`TECHMANIA failed to start: ${error.message}`);
-      sendState({ stage: 'error', progress: 0, message: 'TECHMANIA could not start. Open the log for details.' });
-    });
-    return true;
+    await once(child, 'spawn');
+    child.unref();
   } catch (error) {
     writeLog(`TECHMANIA failed to start: ${error.message}`);
-    sendState({ stage: 'error', progress: 0, message: 'TECHMANIA could not start. Open the log for details.' });
-    return false;
+    throw new Error('TECHMANIA could not start. Open the log for details.');
   }
+  setTimeout(() => app.quit(), 300);
 }
 
 function registerStartup() {
@@ -89,59 +98,59 @@ function registerStartup() {
   }
 }
 
-async function runUpdater() {
-  if (updateRunning) return { started: false };
-  updateRunning = true;
-  const target = paths();
-  writeLog(`Launcher started in ${target.root}`);
-
-  if (!fs.existsSync(target.game) || !fs.existsSync(target.updater)) {
-    const missing = !fs.existsSync(target.game) ? 'TECHMANIA.exe' : 'TECHMANIA-Updater.ps1';
-    updateRunning = false;
-    sendState({ stage: 'error', progress: 0, message: `${missing} is missing. Keep the launcher beside the TECHMANIA files.` });
-    return { started: false };
+async function runUpdater(target) {
+  if (!fs.existsSync(target.updater)) {
+    throw new Error('TECHMANIA-Updater.ps1 is missing. Keep the launcher beside the TECHMANIA files.');
   }
-
-  sendState({ stage: 'check', progress: 4, message: 'Reading the installed cabinet release…', version: installedVersion() });
-  const powerShell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  sendState({ stage: 'check', progress: 4, message: 'Preparing to check the installed cabinet release…', version: installedVersion() });
+  await closeRunningGame(target);
   const child = spawn(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', target.updater], {
     cwd: target.root,
     windowsHide: true
   });
-  let failureReported = false;
+  let updaterError;
 
   const output = readline.createInterface({ input: child.stdout });
   output.on('line', (line) => {
     writeLog(line);
     const state = classifyUpdaterLine(line);
     if (state) {
-      if (state.stage === 'error') failureReported = true;
-      sendState(state);
+      if (state.stage === 'error') updaterError = state.message;
+      else sendState(state);
     }
   });
   child.stderr.on('data', (chunk) => writeLog(chunk.toString().trim()));
 
   child.on('error', (error) => {
-    updateRunning = false;
-    failureReported = true;
     writeLog(`Updater failed to start: ${error.message}`);
-    sendState({ stage: 'error', progress: 0, message: 'Windows could not start the updater. Open the log for details.' });
+    updaterError = 'Windows could not start the updater. Open the log for details.';
   });
 
-  child.on('close', (code) => {
-    updateRunning = false;
-    if (code !== 0) {
-      if (!failureReported) {
-        sendState({ stage: 'error', progress: 0, message: 'The update stopped before installation finished. Retry, or launch the installed build offline.' });
-      }
-      return;
+  const code = await new Promise((resolve) => child.once('close', resolve));
+  if (code === 2) return false;
+  if (code !== 0) throw new Error(updaterError || 'The update stopped before installation finished. Retry, or launch the installed build offline.');
+  sendState({ stage: 'ready', progress: 100, message: 'Client and T2 are ready.', version: installedVersion() });
+  await delay(550);
+  return true;
+}
+
+function startGame(update) {
+  if (operationInProgress) return false;
+  operationInProgress = true;
+  const target = paths();
+  writeLog(`Launcher started in ${target.root}`);
+  (async () => {
+    if (!fs.existsSync(target.game)) {
+      throw new Error('TECHMANIA.exe is missing. Put the launcher beside the game executable.');
     }
-    sendState({ stage: 'ready', progress: 100, message: 'Client and T2 are ready.', version: installedVersion() });
-    setTimeout(() => sendState({ stage: 'launching', progress: 100, message: 'Starting TECHMANIA…' }), 550);
-    setTimeout(launchGame, 1150);
+    const online = update && await runUpdater(target);
+    await launchGame(target, !online);
+  })().catch((error) => {
+    operationInProgress = false;
+    if (mainWindow.isDestroyed()) app.quit();
+    else sendState({ stage: 'error', progress: 0, message: error.message });
   });
-
-  return { started: true };
+  return true;
 }
 
 function createWindow() {
@@ -173,25 +182,29 @@ function createWindow() {
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
-
-app.on('second-instance', () => {
-  if (!mainWindow) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.focus();
-});
-
-app.whenReady().then(() => {
-  app.setAppUserModelId(APP_ID);
-  registerStartup();
-  createWindow();
-  ipcMain.handle('launcher:info', () => ({ installedVersion: installedVersion(), startupEnabled: app.isPackaged, root: paths().root }));
-  ipcMain.handle('launcher:start', runUpdater);
-  ipcMain.handle('launcher:launch-offline', () => launchGame());
-  ipcMain.handle('launcher:open-log', async () => {
-    if (!fs.existsSync(paths().log)) fs.writeFileSync(paths().log, '', 'utf8');
-    return shell.openPath(paths().log);
+if (app.requestSingleInstanceLock()) {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-});
 
-app.on('window-all-closed', () => app.quit());
+  app.whenReady().then(() => {
+    app.setAppUserModelId(APP_ID);
+    registerStartup();
+    createWindow();
+    ipcMain.handle('launcher:info', () => ({ installedVersion: installedVersion(), startupEnabled: app.isPackaged, root: paths().root }));
+    ipcMain.handle('launcher:start', () => ({ started: startGame(true) }));
+    ipcMain.handle('launcher:launch-offline', () => startGame(false));
+    ipcMain.handle('launcher:open-log', async () => {
+      if (!fs.existsSync(paths().log)) fs.writeFileSync(paths().log, '', 'utf8');
+      return shell.openPath(paths().log);
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (!operationInProgress) app.quit();
+  });
+} else {
+  app.quit();
+}
