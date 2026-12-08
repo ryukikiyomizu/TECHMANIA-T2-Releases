@@ -2,6 +2,7 @@ param([switch]$Force)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1')
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $repository = 'ryukikiyomizu/TECHMANIA-T2-Releases'
@@ -47,6 +48,51 @@ function Test-ReleaseConnectionFailure([Exception]$failure) {
         )) { return $true }
     }
     return $false
+}
+
+function Save-UpdateArchive([string]$uri, [string]$destination, [string]$userAgent) {
+    $request = [Net.WebRequest]::CreateHttp($uri)
+    $request.UserAgent = $userAgent
+    $request.Timeout = 120000
+    $request.ReadWriteTimeout = 120000
+    $response = $request.GetResponse()
+    try {
+        $total = $response.ContentLength
+        $received = 0L
+        Write-Step "Download progress $received $total"
+        $lastReported = $received
+        $interval = [Diagnostics.Stopwatch]::StartNew()
+        $buffer = [byte[]]::new(128 * 1024)
+        $source = $response.GetResponseStream()
+        $file = [IO.File]::Create($destination)
+        try {
+            while ($true) {
+                try { $count = $source.Read($buffer, 0, $buffer.Length) }
+                catch [IO.IOException] {
+                    throw [Net.WebException]::new('Update download was interrupted.', $_.Exception,
+                        [Net.WebExceptionStatus]::ReceiveFailure, $null)
+                }
+                if ($count -eq 0) { break }
+                $file.Write($buffer, 0, $count)
+                $received += $count
+                if ($lastReported -eq 0 -or $interval.ElapsedMilliseconds -ge 250) {
+                    Write-Step "Download progress $received $total"
+                    $lastReported = $received
+                    $interval.Restart()
+                }
+            }
+        }
+        finally {
+            $file.Dispose()
+        }
+        if ($total -ge 0 -and $received -lt $total) {
+            throw [Net.WebException]::new('Update download ended early.', [Net.WebExceptionStatus]::ReceiveFailure)
+        }
+        if ($received -ne $lastReported) { Write-Step "Download progress $received $total" }
+    }
+    finally {
+        $response.Dispose()
+    }
 }
 
 function Get-CabinetBuildVersion([string]$tag) {
@@ -187,9 +233,10 @@ try {
         Write-Step "Downloading $releaseTag..."
         $contactingReleaseServer = $true
         Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$assetBase/$checksumName" -OutFile $downloadedChecksum -TimeoutSec 8
-        Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri "$assetBase/$archiveName" -OutFile $downloadedArchive -TimeoutSec 120
+        Save-UpdateArchive "$assetBase/$archiveName" $downloadedArchive $headers['User-Agent']
         $contactingReleaseServer = $false
 
+        Write-Step 'Verifying the update checksum...'
         $expectedHash = ((Get-Content -LiteralPath $downloadedChecksum -Raw).Trim() -split '\s+')[0].ToUpperInvariant()
         $actualHash = (Get-FileHash -LiteralPath $downloadedArchive -Algorithm SHA256).Hash.ToUpperInvariant()
         if ($expectedHash -ne $actualHash) {

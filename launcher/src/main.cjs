@@ -102,7 +102,7 @@ async function runUpdater(target) {
   if (!fs.existsSync(target.updater)) {
     throw new Error('TECHMANIA-Updater.ps1 is missing. Keep the launcher beside the TECHMANIA files.');
   }
-  sendState({ stage: 'check', progress: 4, message: 'Preparing to check the installed cabinet release…', version: installedVersion() });
+  sendState({ stage: 'check', progress: null, message: 'Checking for updates…', version: installedVersion() });
   await closeRunningGame(target);
   const child = spawn(powerShell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', target.updater], {
     cwd: target.root,
@@ -112,8 +112,8 @@ async function runUpdater(target) {
 
   const output = readline.createInterface({ input: child.stdout });
   output.on('line', (line) => {
-    writeLog(line);
     const state = classifyUpdaterLine(line);
+    if (state?.downloadedBytes === undefined) writeLog(line);
     if (state) {
       if (state.stage === 'error') updaterError = state.message;
       else sendState(state);

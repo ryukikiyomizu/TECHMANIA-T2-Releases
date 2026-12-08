@@ -8,24 +8,41 @@ function versionFrom(line) {
 function classifyUpdaterLine(rawLine) {
   const line = rawLine.replace(/^\[TECHMANIA Updater\]\s*/i, '').trim();
   const normalized = line.toLowerCase();
+  const download = normalized.match(/^download progress (\d+) (-?\d+)$/);
+  if (download) {
+    const received = Number(download[1]);
+    const length = Number(download[2]);
+    if (!Number.isSafeInteger(received) || !Number.isSafeInteger(length)) return null;
+    const totalBytes = length > 0 && length >= received ? length : null;
+    return {
+      stage: 'download',
+      progress: totalBytes && received > 0 ? (received / totalBytes) * 100 : null,
+      message: 'Downloading update…',
+      downloadedBytes: received,
+      totalBytes
+    };
+  }
 
   if (normalized.startsWith('checking github releases')) {
-    return { stage: 'check', progress: 12, message: 'Checking the TECHMANIA release channel…' };
+    return { stage: 'check', progress: null, message: 'Checking for updates…' };
   }
   if (normalized.startsWith('already up to date')) {
     return { stage: 'ready', progress: 100, message: 'Client and T2 are current.', version: versionFrom(line) };
   }
-  if (normalized.startsWith('downloading')) {
-    return { stage: 'download', progress: 38, message: 'Downloading the verified cabinet build…', version: versionFrom(line) };
+  if (normalized.startsWith('downloading ')) {
+    return { stage: 'download', progress: null, message: 'Downloading update…', version: versionFrom(line) };
+  }
+  if (normalized.startsWith('verifying the update checksum')) {
+    return { stage: 'verify', progress: null, message: 'Verifying update…' };
   }
   if (normalized.startsWith('extracting verified update')) {
-    return { stage: 'verify', progress: 64, message: 'Checksum passed. Preparing the patch…' };
+    return { stage: 'extract', progress: null, message: 'Extracting update…' };
   }
   if (normalized.startsWith('installing update')) {
-    return { stage: 'patch', progress: 82, message: 'Installing TECHMANIA and the T2 theme…' };
+    return { stage: 'patch', progress: null, message: 'Installing update…' };
   }
   if (normalized.startsWith('rolling back incomplete update')) {
-    return { stage: 'rollback', progress: 82, message: 'Restoring the previous installation…' };
+    return { stage: 'rollback', progress: null, message: 'Restoring the previous installation…' };
   }
   if (normalized.startsWith('updated successfully')) {
     return { stage: 'ready', progress: 100, message: 'Sync complete. Handing off to TECHMANIA…', version: versionFrom(line) };

@@ -37,7 +37,10 @@ function makeRelease(tempRoot, files) {
 function runUpdater(gameRoot, release, force = true, failure = '') {
   const updater = path.join(gameRoot, 'TECHMANIA-Updater.ps1');
   const wrapper = path.join(gameRoot, 'run-test-update.ps1');
-  fs.copyFileSync(updaterSource, updater);
+  const source = fs.readFileSync(updaterSource, 'utf8');
+  const fixtureSource = source.replace('$response = $request.GetResponse()', '$response = Get-TestArchiveResponse $uri');
+  assert.notEqual(source, fixtureSource);
+  fs.writeFileSync(updater, fixtureSource);
   fs.writeFileSync(wrapper, String.raw`
 Import-Module Microsoft.PowerShell.Utility
 function Get-Process {
@@ -54,15 +57,29 @@ function Invoke-WebRequest {
         $release = [uri]($prefix + 'tag/' + $env:TEST_RELEASE_TAG)
         return [pscustomobject]@{ BaseResponse = @{ RequestMessage = @{ RequestUri = $release } } }
     }
-    if ($env:TEST_FAILURE -eq 'download') { throw [Net.WebException]::new('Offline', [Net.WebExceptionStatus]::ConnectFailure) }
     $assets = $prefix + 'download/' + $env:TEST_RELEASE_TAG + '/'
-    if ($Uri -eq ($assets + 'TECHMANIA-Update.zip')) {
-        Copy-Item -LiteralPath $env:TEST_RELEASE_ZIP -Destination $OutFile -Force
-    } elseif ($Uri -eq ($assets + 'TECHMANIA-Update.zip.sha256')) {
+    if ($Uri -eq ($assets + 'TECHMANIA-Update.zip.sha256')) {
+        if ($env:TEST_FAILURE -eq 'download') {
+            [IO.File]::WriteAllText($OutFile, 'test')
+            return
+        }
         Copy-Item -LiteralPath $env:TEST_RELEASE_CHECKSUM -Destination $OutFile -Force
     } else {
         throw "Unexpected URL $Uri"
     }
+}
+function Get-TestArchiveResponse {
+    param([string]$Uri)
+    $expected = 'https://github.com/ryukikiyomizu/TECHMANIA-T2-Releases/releases/download/' + $env:TEST_RELEASE_TAG + '/TECHMANIA-Update.zip'
+    if ($Uri -ne $expected) { throw "Unexpected archive URL $Uri" }
+    if ($env:TEST_FAILURE -eq 'download') { throw [Net.WebException]::new('Offline', [Net.WebExceptionStatus]::ConnectFailure) }
+    $stream = [IO.File]::OpenRead($env:TEST_RELEASE_ZIP)
+    $length = $stream.Length
+    if ($env:TEST_FAILURE -eq 'early-eof') { $length++ }
+    $response = [pscustomobject]@{ ContentLength = $length; Stream = $stream }
+    $response | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value { return $this.Stream }
+    $response | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Stream.Dispose() }
+    return $response
 }
 if ($env:TEST_FORCE -eq '1') {
     & $env:TEST_UPDATER -Force
@@ -124,8 +141,27 @@ test('installs a theme-only release and records its tag', () => {
 
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(fs.readFileSync(path.join(gameRoot, 'Themes/Technika 2.tmtheme'), 'utf8'), 'new-theme');
+  const size = fs.statSync(release.archive).size;
+  const steps = result.stdout.split(/\r?\n/);
+  const reports = steps.filter((line) => line.includes('Download progress'));
+  assert.equal(reports[0], '[TECHMANIA Updater] Download progress 0 ' + size);
+  assert.equal(reports.at(-1), '[TECHMANIA Updater] Download progress ' + size + ' ' + size);
+  assert.ok(steps.indexOf(reports.at(-1)) < steps.indexOf('[TECHMANIA Updater] Verifying the update checksum...'));
   assert.equal(fs.readFileSync(path.join(gameRoot, '.techmania-release'), 'utf8').trim(), 'v-test.1');
   fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('keeps the installed release if the download ends before the declared length', (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mxgg-updater-early-eof-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const gameRoot = path.join(tempRoot, 'game');
+  write(gameRoot, 'Themes/Technika 2.tmtheme', 'old-theme');
+  const release = makeRelease(tempRoot, { 'Themes/Technika 2.tmtheme': 'new-theme' });
+  const result = runUpdater(gameRoot, release, true, 'early-eof');
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /ready to launch offline/);
+  assert.doesNotMatch(result.stdout, /Verifying the update checksum/);
+  assert.equal(fs.readFileSync(path.join(gameRoot, 'Themes/Technika 2.tmtheme'), 'utf8'), 'old-theme');
 });
 
 test('installs a client-only release without replacing the T2 theme', () => {

@@ -8,12 +8,14 @@
     <link rel="icon" href="data:,">
     <link rel="stylesheet" href="./styles.css">
   </head>
-  <body class="is-booting" data-stage="check">
+  <body data-stage="check">
     <main class="updater" aria-label="MXGG-TECHMANIA launcher">
       <p id="activity-label" class="status" aria-live="polite" aria-atomic="true">Checking for updates…</p>
-      <div class="progress-track is-indeterminate" role="progressbar" aria-label="Update progress" aria-valuemin="0" aria-valuemax="100" aria-valuetext="Checking for updates">
-        <span class="progress-fill"></span>
+      <div class="progress-indicator">
+        <progress class="progress-track" max="100" aria-label="Update progress"></progress>
+        <span class="progress-sweep" aria-hidden="true"></span>
       </div>
+      <p id="progress-detail" class="progress-detail" aria-hidden="true"></p>
 
       <div class="recovery-actions" aria-label="Recovery actions">
         <button id="retry-button" type="button">Retry update</button>
